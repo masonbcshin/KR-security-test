@@ -1,0 +1,102 @@
+name: Additional frozen ETF research refresh 2026-12-11
+on:
+  push:
+    branches: ['research/refresh-2026-12-11-additional']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  gold:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 53625d33402fe40d02af01a8ad621b82dddfa736
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r gold_instrument_ablation/requirements.txt
+      - name: Refresh original gold futures vs spot and proxy studies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import sys
+          import pandas as pd
+          sys.path.insert(0,"gold_instrument_ablation")
+          import backtest as bt
+          orig=bt.download_one
+          end=pd.Timestamp("2026-12-11")
+          def capped(*args,**kw):
+              d=orig(*args,**kw).loc[:end]
+              print("SOURCE",args[0],d.index.min(),d.index.max())
+              if d.empty or (args[0].endswith(".KS") and d.index.max()!=end): raise RuntimeError("STALE "+str(args[0]))
+              return d
+          bt.download_one=capped
+          bt.main()
+          import etn_proxy_backtest_naver as etn
+          orig_etn=etn.download_naver_etn
+          def cap_etn():
+              d=orig_etn().loc[:end]
+              if d.empty or d.index.max()!=end: raise RuntimeError("STALE ETN")
+              return d
+          etn.download_naver_etn=cap_etn
+          etn.main()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: refresh-gold
+          path: |
+            gold_instrument_ablation/out
+            gold_instrument_ablation/out_etn
+  fx:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6f20961aead16bd919cece68802758f134036f40
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r fx_hedge_longstudy/requirements.txt
+      - name: Refresh original FX study through last completed month
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("fx_hedge_longstudy/run.py")
+          s=p.read_text().replace("2026-09-30","2026-11-30").replace("2026-10-01","2026-12-01").replace("2026-09","2026-11")
+          p.write_text(s)
+          PY
+          python - <<'PY'
+          import sys,pandas as pd
+          sys.path.insert(0,"fx_hedge_longstudy")
+          import run as core
+          orig=core.fred
+          def fresh(code):
+              s=orig(code).loc[:"2026-11-30"]
+              if code=="IR3TIB01USM156N" and pd.Timestamp("2020-04-01") not in s.index:
+                  f=pd.read_csv("fx_hedge_inputs/FALLBACK_US_2020_04.csv")
+                  assert len(f)==1 and f.loc[0,"date"]=="2020-04-01" and f.loc[0,"source_series"]=="TB3MS"
+                  s.loc["2020-04-01"]=float(f.loc[0,"rate_percent"]);s=s.sort_index()
+              print("SOURCE",code,s.index.min(),s.index.max(),len(s))
+              if code=="DEXKOUS":
+                  assert s.index.max()>=pd.Timestamp("2026-11-27"),"STALE FX"
+              else:
+                  assert s.index.max()>=pd.Timestamp("2026-10-01"),"STALE RATES"
+              s.to_csv(core.OUT/(code+".csv"))
+              return s
+          core.fred=fresh
+          core.main()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: refresh-fx
+          path: fx_hedge_longstudy/out
