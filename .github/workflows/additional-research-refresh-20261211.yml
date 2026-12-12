@@ -26,6 +26,17 @@ jobs:
           from pathlib import Path
           p=Path("fx_hedge_longstudy/run.py")
           s=p.read_text().replace("2026-09-30","2026-11-30").replace("2026-10-01","2026-12-01").replace("2026-09","2026-11")
+          # Align on the full requested monthly index before lagging. This
+          # only exposes the already available October rates in November;
+          # it neither fills future rates nor alters the original one-month lag.
+          old='krm=kr.groupby(kr.index.to_period("M")).last()/100'
+          new='krm=(kr.groupby(kr.index.to_period("M")).last()/100).reindex(pd.period_range(kr.index.min().to_period("M"), LAST, freq="M"))'
+          assert old in s
+          s=s.replace(old,new)
+          old='usm=us.groupby(us.index.to_period("M")).last()/100'
+          new='usm=(us.groupby(us.index.to_period("M")).last()/100).reindex(pd.period_range(us.index.min().to_period("M"), LAST, freq="M"))'
+          assert old in s
+          s=s.replace(old,new)
           p.write_text(s)
           PY
           python - <<'PY'
