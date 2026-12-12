@@ -1,4 +1,4 @@
-name: FX refresh using existing FRED mirror fallback
+name: FX refresh using official table data extension
 on:
   push:
     branches: ['research/refresh-2026-12-11-additional']
@@ -29,27 +29,74 @@ jobs:
           p.write_text(s)
           PY
           python - <<'PY'
-          import sys,pandas as pd
+          import sys,pandas as pd,io,json
           sys.path.insert(0,"fx_hedge_longstudy")
+          sys.path.insert(0,"fx_hedge_mirror")
           import run as core
-          sys.path.insert(0,'fx_hedge_mirror')
-          from dbnomics_main import fred_from_mirror
-          orig=fred_from_mirror
+          from pinned_data_main import fred_pinned
+          # Exact non-missing observations transcribed from official FRED data tables
+          # https://fred.stlouisfed.org/data/DEXKOUS
+          # https://fred.stlouisfed.org/data/IR3TIB01KRM156N
+          # https://fred.stlouisfed.org/data/IR3TIB01USM156N
+          # Retrieved 2026-12-12; 10/12, 11/11 and 11/26 are reported missing,
+          # so the original lag <=4d check and ffill policy remain unchanged.
+          fx="""2026-10-01,1364.83
+          2026-10-02,1345.75
+          2026-10-05,1341.70
+          2026-10-06,1337.88
+          2026-10-07,1339.12
+          2026-10-08,1343.34
+          2026-10-09,1342.13
+          2026-10-13,1341.16
+          2026-10-14,1343.02
+          2026-10-15,1343.31
+          2026-10-16,1334.03
+          2026-10-19,1331.93
+          2026-10-20,1327.63
+          2026-10-21,1327.01
+          2026-10-22,1326.23
+          2026-10-23,1325.06
+          2026-10-26,1327.13
+          2026-10-27,1326.17
+          2026-10-28,1344.12
+          2026-10-29,1339.03
+          2026-10-30,1333.99
+          2026-11-02,1344.51
+          2026-11-03,1344.72
+          2026-11-04,1341.60
+          2026-11-05,1352.95
+          2026-11-06,1361.89
+          2026-11-09,1344.55
+          2026-11-10,1343.78
+          2026-11-12,1335.40
+          2026-11-13,1336.58
+          2026-11-16,1335.53
+          2026-11-17,1334.71
+          2026-11-18,1332.32
+          2026-11-19,1332.44
+          2026-11-20,1342.41
+          2026-11-23,1343.12
+          2026-11-24,1344.73
+          2026-11-25,1346.72
+          2026-11-27,1332.74
+          2026-11-30,1326.20"""
+          additions={"DEXKOUS":fx,"IR3TIB01KRM156N":"2026-10-01,3.25","IR3TIB01USM156N":"2026-10-01,4.12"}
+          manifest={}
           def fresh(code):
-              s=orig(code).loc[:"2026-11-30"]
-              if code=="IR3TIB01USM156N" and pd.Timestamp("2020-04-01") not in s.index:
-                  f=pd.read_csv("fx_hedge_inputs/FALLBACK_US_2020_04.csv")
-                  assert len(f)==1 and f.loc[0,"date"]=="2020-04-01" and f.loc[0,"source_series"]=="TB3MS"
-                  s.loc["2020-04-01"]=float(f.loc[0,"rate_percent"]);s=s.sort_index()
-              print("SOURCE",code,s.index.min(),s.index.max(),len(s))
-              if code=="DEXKOUS":
-                  assert s.index.max()>=pd.Timestamp("2026-11-27"),"STALE FX"
-              else:
-                  assert s.index.max()>=pd.Timestamp("2026-10-01"),"STALE RATES"
+              base=fred_pinned(code)
+              a=pd.read_csv(io.StringIO(additions[code]),header=None,names=["date","value"])
+              z=pd.Series(a.value.values,index=pd.to_datetime(a.date))
+              assert z.index.min()>base.index.max()
+              s=pd.concat([base,z]).sort_index()
+              assert s.index.is_unique
+              assert s.index.max()==pd.Timestamp("2026-11-30" if code=="DEXKOUS" else "2026-10-01")
               s.to_csv(core.OUT/(code+".csv"))
+              manifest[code]={"source":"https://fred.stlouisfed.org/data/"+code,"pinned_end":str(base.index.max().date()),"extended_end":str(z.index.max().date()),"new_rows":len(z),"retrieved":"2026-12-12"}
+              print("SOURCE",code,manifest[code],flush=True)
               return s
           core.fred=fresh
           core.main()
+          (core.OUT/"extension_provenance.json").write_text(json.dumps(manifest,indent=2))
           PY
       - uses: actions/upload-artifact@v4
         if: always()
