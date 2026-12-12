@@ -1,0 +1,192 @@
+name: Frozen research refresh 2026-12-11
+on:
+  push:
+    branches: ['research/refresh-2026-12-11']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  etf-daily:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b0f72c4530091cb97e1365acf559e8a1fbbebc75
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r unified_head_to_head/requirements.txt
+      - name: Compare fixed production variants using the existing daily simulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd unified_head_to_head
+          python - <<'PY'
+          import json, itertools
+          import pandas as pd
+          import yfinance as yf
+          import run_unified as u
+          END=pd.Timestamp("2026-12-11")
+          START=pd.Timestamp("2024-01-02")
+          codes=["069500","143850","449180","148070","132030","411060","153130"]
+          raw,adj,ao={}, {}, {}
+          for code in codes:
+              t=code+".KS"
+              d=yf.download(t,start="2010-01-01",end="2026-12-12",auto_adjust=False,progress=False,threads=False)
+              if isinstance(d.columns,pd.MultiIndex): d=d.xs(t,level=-1,axis=1)
+              d.index=pd.to_datetime(d.index).tz_localize(None).normalize()
+              if d.empty or d.index.max()!=END: raise RuntimeError(f"STALE {t}: {d.index.max()}")
+              raw[code]=d["Close"]; adj[code]=d["Adj Close"]; ao[code]=d["Open"]*d["Adj Close"]/d["Close"]
+          r,a,o=map(pd.DataFrame,(raw,adj,ao))
+          idx=r.dropna().index.intersection(a.dropna().index).intersection(o.dropna().index)
+          r,a,o=[x.loc[idx] for x in (r,a,o)]
+          assert idx.max()==END and len(r.loc[:START])>=250
+          for n,x in [("raw",r),("adjusted_close",a),("adjusted_open",o)]: x.to_csv(u.OUT/(n+".csv"))
+          variants={"v1":("143850","132030","BALANCED_TREND_V1"),"v1.1":("143850","411060","BALANCED_TREND_V1"),"v1.2":("449180","411060","BALANCED_TREND_V1"),"v2F_original":("143850","132030","BALANCED_TREND_V2F"),"static_original":("143850","132030","STATIC_30_30_15_15_10")}
+          u.EVAL_START=START
+          rows=[]
+          for name,(us,gold,kind) in variants.items():
+              aliases=dict(zip(["K200","SP500H","KTB10","GOLDH","SHORT"],["069500",us,"148070",gold,"153130"]))
+              rr,cc,oo=[x[list(aliases.values())].rename(columns={v:k for k,v in aliases.items()}) for x in (r,a,o)]
+              # Production v1.1/v1.2 use raw SMA; old unified comparator used adjusted SMA.
+              signal=rr if name in {"v1.1","v1.2"} else cc
+              targets=u.balanced_targets(signal,kind)
+              for exe,bp,tax in itertools.product(u.EXECUTIONS,u.COST_BPS,[False,True]):
+                  sim=u.simulate(oo,cc,targets,exe,bp,tax)
+                  assert sim.equity.index.max()==END
+                  z=u.stats(sim)
+                  z.update(strategy=name,execution=exe,cost_bp=bp,tax_proxy=tax,start=str(sim.equity.index.min().date()),end=str(END.date()),total_return=float(sim.equity.iloc[-1]-1))
+                  for label,date in [("2026","2025-12-31"),("since_research","2026-08-26"),("since_v12_decision","2026-10-28")]:
+                      q=sim.equity.loc[:date]
+                      z[label+"_return"]=float(sim.equity.iloc[-1]/q.iloc[-1]-1) if len(q) else None
+                  rows.append(z)
+                  if exe=="next_close" and bp==11.5 and not tax:
+                      sim.equity.to_csv(u.OUT/f"equity_{name}.csv")
+          allr=pd.DataFrame(rows)
+          allr.to_csv(u.OUT/"refresh_all_scenarios.csv",index=False)
+          primary=allr[(allr.execution=="next_close")&(allr.cost_bp==11.5)&(~allr.tax_proxy)]
+          print(primary[["strategy","start","end","CAGR","Sharpe","MDD","Calmar","total_return","2026_return","since_research_return","since_v12_decision_return"]].to_string(index=False))
+          (u.OUT/"refresh_manifest.json").write_text(json.dumps({"as_of":str(END.date()),"source":"Yahoo adjusted return, raw SMA for production v1.1/v1.2; historical unified adjusted SMA otherwise","common_rows":len(idx),"common_start":str(idx.min().date()),"common_end":str(idx.max().date()),"label":"retrospective refresh, not forward confirmation, not actual 09:10 fills","engine":"existing run_unified.simulate; original no initial-entry friction convention"},indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: refresh-etf-daily
+          path: unified_head_to_head/out
+  etf-monthly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ref: ee63299768dae8e7d3fa5ecbdcae29e29658924a
+            path: v11_etf_execution_dividend
+            script: confirm.py
+          - ref: 89af81b3f7d3e2817ac8d8d2d42e0bdbacc91eb1
+            path: sp500_issuer_study
+            script: backtest.py
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r "${{ matrix.path }}/requirements.txt"
+      - name: Refresh complete months without modifying original rules
+        env:
+          STUDY: ${{ matrix.path }}
+          SCRIPT: ${{ matrix.script }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          p=Path(os.environ["STUDY"])
+          for f in p.glob("*.py"):
+              s=f.read_text()
+              s=s.replace('LAST_COMPLETE_MONTH = "2026-09"','LAST_COMPLETE_MONTH = "2026-11"').replace('LAST_COMPLETE_MONTH="2026-09"','LAST_COMPLETE_MONTH="2026-11"').replace('end="2026-10-28"','end="2026-12-12"').replace('end="2026-10-10"','end="2026-12-12"').replace("Full calendar months through 2026-09","Full calendar months through 2026-11")
+              f.write_text(s)
+          PY
+          python "$STUDY/$SCRIPT"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: refresh-${{ matrix.path }}
+          path: ${{ matrix.path }}/out
+  stocks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    env:
+      METHOD: e773d4243b7a644dd0c525daccebdf062bc389a1
+      ASOF: '20261211'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b5907d24280963d90083b45d146fc3ba00b1a49d
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt finance-datareader==0.9.201
+      - name: Resolve and pin fresh public source data
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p vendor work outputs
+          git clone --filter=blob:none --no-checkout https://github.com/yeonghun00/AlphaKRX.git vendor/method
+          git -C vendor/method sparse-checkout init --cone
+          git -C vendor/method sparse-checkout set etl ml
+          git -C vendor/method fetch --depth=1 origin "$METHOD"
+          git -C vendor/method checkout --detach FETCH_HEAD
+          git clone --depth=1 --filter=blob:none --sparse https://github.com/yeonghun00/AlphaKRX.git vendor/data
+          git -C vendor/data sparse-checkout set data/raw_financial
+          DATA_SHA=$(git -C vendor/data rev-parse HEAD)
+          MARCAP_SHA=$(git ls-remote https://github.com/FinanceData/marcap.git HEAD | cut -f1)
+          test -n "$DATA_SHA" && test -n "$MARCAP_SHA"
+          echo "DATA_SHA=$DATA_SHA" >> "$GITHUB_ENV"
+          echo "MARCAP_SHA=$MARCAP_SHA" >> "$GITHUB_ENV"
+          printf 'method=%s\ndata=%s\nmarcap=%s\n' "$METHOD" "$DATA_SHA" "$MARCAP_SHA" | tee outputs/source_shas.txt
+      - name: Build fresh audited PIT database
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/build_forward_research_db.py --method-alphakrx-root vendor/method --data-alphakrx-root vendor/data --method-alphakrx-sha "$METHOD" --data-alphakrx-sha "$DATA_SHA" --marcap-sha "$MARCAP_SHA" --signal-date "$ASOF" --start-year 2011 --financial-start-year 2015 --db work/refresh.db --manifest outputs/snapshot_manifest.json
+          python - <<'PY'
+          import json, datetime
+          m=json.load(open("outputs/snapshot_manifest.json"))
+          d=datetime.datetime.strptime(m["max_financial_available_date"],"%Y%m%d")
+          assert (datetime.datetime(2026,12,11)-d).days<=180, "STALE PIT financials"
+          PY
+      - name: Run corrected original equity tournament
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/run_corrected_tournament_authoritative.py --alphakrx-root vendor/method --db work/refresh.db --feature-start 20150101 --test-start 20180101 --end "$ASOF" --output outputs/tournament
+          cat outputs/tournament/comparison.csv
+      - name: Run frozen cadence research (historical reproduction guards remain intact)
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s outputs/snapshot_manifest.json
+          python - <<'PY'
+          import json,datetime
+          m=json.load(open("outputs/snapshot_manifest.json")); assert (datetime.datetime(2026,12,11)-datetime.datetime.strptime(m["max_financial_available_date"],"%Y%m%d")).days<=180
+          PY
+          python scripts/run_etf_rebalance_robustness.py --alphakrx-root vendor/method --db work/refresh.db --feature-start 20150101 --test-start 20180101 --end "$ASOF" --output outputs/cadence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: refresh-stocks-and-cadence
+          path: |
+            outputs/**/*.csv
+            outputs/**/*.json
+            outputs/**/*.md
+            outputs/*.txt
