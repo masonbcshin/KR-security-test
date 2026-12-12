@@ -1,0 +1,220 @@
+name: PQ and factor retrospective refresh 2026-12-11
+on:
+  push:
+    branches: ['research/refresh-2026-12-11-pq-factors']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pq-factors:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    env:
+      METHOD: e773d4243b7a644dd0c525daccebdf062bc389a1
+      ASOF: '20261211'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b5907d24280963d90083b45d146fc3ba00b1a49d
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt finance-datareader==0.9.201
+      - name: Resolve and pin fresh public source data
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p vendor work outputs
+          git clone --filter=blob:none --no-checkout https://github.com/yeonghun00/AlphaKRX.git vendor/method
+          git -C vendor/method sparse-checkout init --cone
+          git -C vendor/method sparse-checkout set etl ml
+          git -C vendor/method fetch --depth=1 origin "$METHOD"
+          git -C vendor/method checkout --detach FETCH_HEAD
+          git clone --depth=1 --filter=blob:none --sparse https://github.com/yeonghun00/AlphaKRX.git vendor/data
+          git -C vendor/data sparse-checkout set data/raw_financial
+          DATA_SHA=$(git -C vendor/data rev-parse HEAD)
+          MARCAP_SHA=$(git ls-remote https://github.com/FinanceData/marcap.git HEAD | cut -f1)
+          test -n "$DATA_SHA" && test -n "$MARCAP_SHA"
+          echo "DATA_SHA=$DATA_SHA" >> "$GITHUB_ENV"
+          echo "MARCAP_SHA=$MARCAP_SHA" >> "$GITHUB_ENV"
+          printf 'method=%s\ndata=%s\nmarcap=%s\n' "$METHOD" "$DATA_SHA" "$MARCAP_SHA" | tee outputs/source_shas.txt
+      - name: Build fresh audited PIT database
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/build_forward_research_db.py --method-alphakrx-root vendor/method --data-alphakrx-root vendor/data --method-alphakrx-sha "$METHOD" --data-alphakrx-sha "$DATA_SHA" --marcap-sha "$MARCAP_SHA" --signal-date "$ASOF" --start-year 2011 --financial-start-year 2015 --db work/refresh.db --manifest outputs/snapshot_manifest.json
+          python - <<'PY'
+          import json, datetime
+          m=json.load(open("outputs/snapshot_manifest.json"))
+          d=datetime.datetime.strptime(m["max_financial_available_date"],"%Y%m%d")
+          assert (datetime.datetime(2026,12,11)-d).days<=180, "STALE PIT financials"
+          PY
+      - name: Load exact original challenger modules and frozen reference signals
+        shell: bash
+        run: |
+          set -euo pipefail
+          for sha in 632cd395b38235dc48dc33e5fc061fb79d59449b efccfebe02b257aa6cfc59c00b2315d323188ea7 eaa079a4c9b6d9b8a6ecef392359027aec898cc5 d79817b1fb4792ab4b2099b191808972c4fded75 b0f72c4530091cb97e1365acf559e8a1fbbebc75; do
+            git fetch --depth=1 origin "$sha"
+          done
+          git show 632cd395b38235dc48dc33e5fc061fb79d59449b:scripts/run_gpa_single_factor.py > scripts/run_gpa_single_factor.py
+          git show efccfebe02b257aa6cfc59c00b2315d323188ea7:scripts/run_lowbeta60_single.py > scripts/run_lowbeta60_single.py
+          git show eaa079a4c9b6d9b8a6ecef392359027aec898cc5:scripts/run_etf_ivol63.py > scripts/run_etf_ivol63.py
+          git show d79817b1fb4792ab4b2099b191808972c4fded75:scripts/run_etf_trend_overlay.py > scripts/run_etf_trend_overlay.py
+          git show b0f72c4530091cb97e1365acf559e8a1fbbebc75:unified_head_to_head/pq_84d_authoritative_signals.csv > work/frozen_signals.csv
+          pip install yfinance
+      - name: Reuse frozen computations without mislabeling refreshed metrics as historical reproduction
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONPATH=scripts:vendor/method python - <<'PY'
+          import json,traceback
+          from pathlib import Path
+          import numpy as np,pandas as pd
+          import run_portable_tournament as rpt
+          import run_long_reversal_challenger as rev
+          import run_personal_quant_baseline as pq
+          import run_etf_proxy_baseline as ep
+          import run_etf_rebalance_robustness as cad
+          import run_etf_fixed_risk_budget as rb
+          import run_etf_safe_sleeve_study as safe
+          import run_gpa_single_factor as gpa
+          import run_lowbeta60_single as low
+          import run_etf_trend_overlay as trend
+          import run_etf_ivol63 as ivol
+          import yfinance as yf
+          out=Path("outputs/refresh");out.mkdir(parents=True,exist_ok=True)
+          db=Path("work/refresh.db").resolve()
+          end="20261211";start="20180101"
+          cfg=rpt.Config("20150101",start,end)
+          fe=rev._register_corrected_mom36(Path("vendor/method").resolve(),db,cfg)(str(db))
+          panel=fe.prepare_ml_data(start_date=cfg.feature_start,end_date=cfg.end,target_horizon=cfg.horizon,min_market_cap=cfg.min_market_cap,use_cache=False,n_workers=1)
+          panel=rpt.common_universe(rpt.add_q5_proxy_fields(panel,db)).sort_values(["date","stock_code"]).reset_index(drop=True)
+          assert not panel.empty
+          rebal=rpt.global_rebalance_dates(panel,cfg)
+          print("PANEL_RANGE",panel.date.min(),panel.date.max(),"LAST_42",rebal[-1],flush=True)
+          rows=[];failures=[]
+          def record(name,sm,eq=None,**extra):
+              row={"strategy":name,**sm,**extra}
+              if eq is not None and len(eq):
+                  e=eq.copy();e["date"]=e["date"].astype(str)
+                  assert e.date.max()==end,(name,e.date.max(),end)
+                  q=e.loc[e.date<="20260320","equity"]
+                  if len(q): row["since_old_cutoff_return"]=float(e.equity.iloc[-1]/q.iloc[-1]-1)
+                  e.to_csv(out/(name+"_equity.csv"),index=False)
+              rows.append(row)
+              pd.DataFrame(rows).to_csv(out/"comparison.csv",index=False)
+              print("RESULT",name,json.dumps(row,default=str),flush=True)
+          def attempt(name,fn):
+              try:fn()
+              except Exception as e:
+                  failures.append({"study":name,"error":str(e)})
+                  (out/"failures.json").write_text(json.dumps(failures,indent=2))
+                  traceback.print_exc()
+          def factor(mod,name,coverage,builder):
+              c=coverage(panel,rebal);c.to_csv(out/(name+"_coverage.csv"),index=False)
+              assert len(c) and c.coverage_pass.all(),"original factor data coverage gate failed"
+              sig=builder(panel,rebal)
+              sm=rpt.save_result(out,name,sig,rpt.events_from_signals(sig,cfg),db,cfg)
+              e=pd.read_csv(out/name/"equity_curve.csv",dtype={"date":str})
+              record(name,sm,e)
+          def reversal():
+              old=rpt.LOWVOL_TREND
+              try:
+                  rpt.LOWVOL_TREND=rev.REVERSAL_FEATURES
+                  sig=rpt.static_signals(panel,cfg,rebal,"lowvol_trend_long_reversal")
+                  name="lowvol_trend_long_reversal"
+                  sm=rpt.save_result(out,name,sig,rpt.events_from_signals(sig,cfg),db,cfg)
+                  record(name,sm,pd.read_csv(out/name/"equity_curve.csv",dtype={"date":str}))
+              finally:rpt.LOWVOL_TREND=old
+          def cap_top():
+              for n in pq.TOP_NS:
+                  name=f"cap_top{n}_fractional"
+                  sm,tx,eq=pq.save_fractional(out,name,pq.signal_frame(panel,rebal,n),pq.cap_events(panel,rebal,n),db,cfg)
+                  record(name,sm,eq)
+          attempt("long_reversal",reversal)
+          attempt("GPA",lambda:factor(gpa,"gross_profitability_single",gpa.gpa_coverage,gpa.build_gpa_signals))
+          attempt("LowBeta60",lambda:factor(low,"lowbeta60_single",low.beta_coverage,low.build_lowbeta_signals))
+          attempt("stock_cap_baskets",cap_top)
+          def etfs():
+              frames,audit=ep.fetch_etf_prices(start,end,out)
+              raw,volume=ep.common_price_frames(frames,start,end)
+              assert raw.index.max()==end
+              def sim(name,events):
+                  tx,ledger,eq=ep.simulate_fractional_etf(events,raw,volume,cfg)
+                  sm=rpt.summarize(eq,tx,ledger,cfg);record(name,sm,eq)
+              for name,candidate in ep.CANDIDATES.items():
+                  events,sig=ep.candidate_events(panel,rebal,candidate)
+                  sim("proxy_"+name,events)
+              for n in cad.CADENCES:
+                  dates=cad.cadence_dates(panel,start,end,n)
+                  events,sig=ep.candidate_events(panel,dates,cad.ETF_CANDIDATE)
+                  sim(f"cadence_{n}d",events)
+                  sig.to_csv(out/f"cadence_{n}d_signals.csv",index=False)
+              sig=pd.read_csv(out/"cadence_84d_signals.csv",dtype={"date":str,"stock_code":str})
+              frozen=pd.read_csv("work/frozen_signals.csv",dtype={"date":str,"stock_code":str})
+              key=["date","stock_code"]
+              old=sig[sig.date<="20260320"].merge(frozen,on=key,how="outer",indicator=True,suffixes=("_refresh","_frozen"))
+              drift=float((old.target_weight_refresh-old.target_weight_frozen).abs().max())
+              manifest={"historical_signal_rows":len(old),"all_dates_and_codes_match":bool(old._merge.eq("both").all()),"max_weight_drift":drift,"latest_84d_signal":str(sig.date.max()),"label":"fresh retrospective replay; no claim of historical byte-identical reproduction or genuine forward evidence"}
+              (out/"pq_signal_audit.json").write_text(json.dumps(manifest,indent=2))
+              print("PQ_SIGNAL_AUDIT",manifest,flush=True)
+              # A latest simulation must contain all actual 84-session events.
+              sessions=pq.trading_dates(db,start,end)
+              expected=[str(d) for d in sessions[::84]]
+              if list(sorted(sig.date.unique()))!=expected:
+                  raise RuntimeError("84-day schedule mismatch versus actual sessions; no PQ inference")
+              base_map={d:g.set_index("stock_code").target_weight.astype(float) for d,g in sig.groupby("date")}
+              rb.TEST_END=end
+              r=raw[["226490","229200"]];v=volume[["226490","229200"]]
+              for exposure in rb.EXPOSURES:
+                  tx,eq=rb.simulate(sig,r,v,exposure)
+                  record("risk_budget_"+str(int(exposure*100)),rb.metrics(eq,tx),eq)
+              safe.TEST_END=end
+              for code in [None,*safe.FULL_CANDIDATES,*safe.DIAGNOSTIC_ONLY]:
+                  def safe_one(code=code):
+                      rr,vv=safe.build_price_panel(r,v,code)
+                      if code:
+                          data=safe.fetch(code,"20171201",end)
+                          assert str(data.date.max())==end
+                          begin=max(start,str(data.date.min()))
+                      else:begin=start
+                      # Preserve frozen historical official events, extend with separately labeled Yahoo provider events.
+                      if code in safe.FULL_CANDIDATES:
+                          d=yf.Ticker(code+".KS").history(start="2026-03-21",end="2026-12-12",auto_adjust=False,actions=True)
+                          assert not d.empty and str(d.index.max().date())=="2026-12-11"
+                          div=d.loc[d.Dividends>0,"Dividends"]
+                          if len(div)==0:raise RuntimeError("no latest provider dividends; official parity unavailable")
+                          safe.DISTRIBUTIONS[code].update({x.strftime("%Y%m%d"):float(y) for x,y in div.items()})
+                          (out/f"provider_dividends_{code}.json").write_text(json.dumps(safe.DISTRIBUTIONS[code],indent=2))
+                      for tax in ([False,True] if code in safe.FULL_CANDIDATES else [False]):
+                          tx,eq,dist,taxsm=safe.simulate(sig,rr,vv,safe_code=code,start=begin,taxable=tax,include_distributions=code in safe.FULL_CANDIDATES)
+                          record("safe_"+str(code)+"_tax"+str(int(tax)),safe.metrics(eq,tx,taxsm),eq,dividend_note="historical disclosed plus unverified Yahoo extension; diagnostic only")
+                  attempt("safe_"+str(code),safe_one)
+              for mod,name in [(trend,"trend_overlay"),(ivol,"ivol63")]:
+                  def overlay(mod=mod,name=name):
+                      frames=mod.fetch_prices(start,end,out)
+                      ext,rr,vv=mod.price_frames(frames,start,end)
+                      assert rr.index.max()==end
+                      if mod is trend:
+                          monthly,states=mod.month_end_states(ext)
+                          states={d:v for d,v in states.items() if d<="20261130"}
+                          ev,ss=mod.build_overlay_events(base_map,states,start,end)
+                      else:ev,ss,_=mod.build_ivol_events(ext,start,end)
+                      tx,ledger,eq=ep.simulate_fractional_etf(ev,rr,vv,cfg)
+                      record(name,rpt.summarize(eq,tx,ledger,cfg),eq)
+                  attempt(name,overlay)
+          attempt("ETF proxy/cadence/PQ",etfs)
+          (out/"failures.json").write_text(json.dumps(failures,indent=2))
+          if failures:raise RuntimeError(f"{len(failures)} studies blocked; see artifacts")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: refresh-pq-factors
+          path: |
+            outputs/**/*.csv
+            outputs/**/*.json
+            outputs/**/*.md
+            outputs/*.txt
