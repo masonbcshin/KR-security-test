@@ -1,4 +1,4 @@
-name: PQ and factor retrospective refresh 2026-12-11
+name: PQ and factor retrospective refresh 2026-12-10 verified market cutoff
 on:
   push:
     branches: ['research/refresh-2026-12-11-pq-factors']
@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 340
     env:
       METHOD: e773d4243b7a644dd0c525daccebdf062bc389a1
-      ASOF: '20261211'
+      ASOF: '20261210'
       PYTHONUNBUFFERED: '1'
     steps:
       - uses: actions/checkout@v4
@@ -35,11 +35,22 @@ jobs:
           git clone --depth=1 --filter=blob:none --sparse https://github.com/yeonghun00/AlphaKRX.git vendor/data
           git -C vendor/data sparse-checkout set data/raw_financial
           DATA_SHA=$(git -C vendor/data rev-parse HEAD)
-          MARCAP_SHA=$(git ls-remote https://github.com/FinanceData/marcap.git HEAD | cut -f1)
+          MARCAP_SHA=24736b7183c1f87631bfc79ae56075d6419bf17c
           test -n "$DATA_SHA" && test -n "$MARCAP_SHA"
           echo "DATA_SHA=$DATA_SHA" >> "$GITHUB_ENV"
           echo "MARCAP_SHA=$MARCAP_SHA" >> "$GITHUB_ENV"
           printf 'method=%s\ndata=%s\nmarcap=%s\n' "$METHOD" "$DATA_SHA" "$MARCAP_SHA" | tee outputs/source_shas.txt
+      - name: Stage latest official 2026 quarterly financial sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          pip install beautifulsoup4 requests
+          python scripts/discover_opendart_bulk_financials.py --output outputs/opendart_discovery
+          for q in 1 2 3; do
+            python scripts/stage_opendart_bulk_financials.py --discovery-json outputs/opendart_discovery/discovery.json --year 2026 --quarter "$q" --output "outputs/opendart_q$q"
+            find vendor/data/data/raw_financial -maxdepth 1 -name "2026_${q}Q_*.zip" -delete
+            cp "outputs/opendart_q$q"/raw_financial/*.zip vendor/data/data/raw_financial/
+          done
       - name: Build fresh audited PIT database
         shell: bash
         run: |
@@ -49,12 +60,24 @@ jobs:
           import json, datetime
           m=json.load(open("outputs/snapshot_manifest.json"))
           d=datetime.datetime.strptime(m["max_financial_available_date"],"%Y%m%d")
-          assert (datetime.datetime(2026,12,11)-d).days<=180, "STALE PIT financials"
+          assert (datetime.datetime(2026,12,10)-d).days<=180, "STALE PIT financials"
           PY
-      - name: Load exact original challenger modules and frozen reference signals
+      - name: Run corrected original equity tournament at verified market cutoff
         shell: bash
         run: |
           set -euo pipefail
+          python scripts/run_corrected_tournament_authoritative.py --alphakrx-root vendor/method --db work/refresh.db --feature-start 20150101 --test-start 20180101 --end "$ASOF" --output outputs/tournament
+          cat outputs/tournament/comparison.csv
+      - name: Load exact original challenger modules and frozen reference signals
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s outputs/snapshot_manifest.json
+          python - <<'PY'
+          import json,datetime
+          m=json.load(open('outputs/snapshot_manifest.json')); assert (datetime.datetime(2026,12,10)-datetime.datetime.strptime(m['max_financial_available_date'],'%Y%m%d')).days<=180
+          PY
           for sha in 632cd395b38235dc48dc33e5fc061fb79d59449b efccfebe02b257aa6cfc59c00b2315d323188ea7 eaa079a4c9b6d9b8a6ecef392359027aec898cc5 d79817b1fb4792ab4b2099b191808972c4fded75 b0f72c4530091cb97e1365acf559e8a1fbbebc75; do
             git fetch --depth=1 origin "$sha"
           done
@@ -65,12 +88,14 @@ jobs:
           git show b0f72c4530091cb97e1365acf559e8a1fbbebc75:unified_head_to_head/pq_84d_authoritative_signals.csv > work/frozen_signals.csv
           pip install yfinance
       - name: Reuse frozen computations without mislabeling refreshed metrics as historical reproduction
+        if: always()
         shell: bash
         run: |
           set -euo pipefail
           PYTHONPATH=scripts:vendor/method python - <<'PY'
-          import json,traceback
+          import json,traceback,datetime
           from pathlib import Path
+          manifest=json.load(open('outputs/snapshot_manifest.json')); assert (datetime.datetime(2026,12,10)-datetime.datetime.strptime(manifest['max_financial_available_date'],'%Y%m%d')).days<=180
           import numpy as np,pandas as pd
           import run_portable_tournament as rpt
           import run_long_reversal_challenger as rev
@@ -86,7 +111,7 @@ jobs:
           import yfinance as yf
           out=Path("outputs/refresh");out.mkdir(parents=True,exist_ok=True)
           db=Path("work/refresh.db").resolve()
-          end="20261211";start="20180101"
+          end="20261210";start="20180101"
           cfg=rpt.Config("20150101",start,end)
           fe=rev._register_corrected_mom36(Path("vendor/method").resolve(),db,cfg)(str(db))
           panel=fe.prepare_ml_data(start_date=cfg.feature_start,end_date=cfg.end,target_horizon=cfg.horizon,min_market_cap=cfg.min_market_cap,use_cache=False,n_workers=1)
@@ -182,8 +207,8 @@ jobs:
                       else:begin=start
                       # Preserve frozen historical official events, extend with separately labeled Yahoo provider events.
                       if code in safe.FULL_CANDIDATES:
-                          d=yf.Ticker(code+".KS").history(start="2026-03-21",end="2026-12-12",auto_adjust=False,actions=True)
-                          assert not d.empty and str(d.index.max().date())=="2026-12-11"
+                          d=yf.Ticker(code+".KS").history(start="2026-03-21",end="2026-12-11",auto_adjust=False,actions=True)
+                          assert not d.empty and str(d.index.max().date())=="2026-12-10"
                           div=d.loc[d.Dividends>0,"Dividends"]
                           if len(div)==0:raise RuntimeError("no latest provider dividends; official parity unavailable")
                           safe.DISTRIBUTIONS[code].update({x.strftime("%Y%m%d"):float(y) for x,y in div.items()})
