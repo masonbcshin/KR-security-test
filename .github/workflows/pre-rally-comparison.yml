@@ -1,0 +1,91 @@
+name: Pre-rally risk-adjusted comparison
+on:
+  push:
+    branches: ['research/pre-rally-comparison-20261215']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  comparison:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b0f72c4530091cb97e1365acf559e8a1fbbebc75
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r unified_head_to_head/requirements.txt
+      - name: Get archived research equity curves
+        run: |
+          set -euo pipefail
+          gh run download 49446623087 -R "$GITHUB_REPOSITORY" -n market-regime-attribution -D audit
+          gh run download 48954531442 -R "$GITHUB_REPOSITORY" -n refresh-pq-factors -D pq
+      - name: Compare before rally using original frozen rules and same window
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONPATH=unified_head_to_head python - <<'PY'
+          import run_authoritative as a
+          import run_unified as u
+          import pandas as pd,numpy as np,yfinance as yf,json
+          from pathlib import Path
+          out=Path("pre_rally");out.mkdir(exist_ok=True)
+          end=pd.Timestamp("2024-12-30")
+          a.END=end
+          u.EVAL_START=pd.Timestamp("2018-01-02")
+          raw=yf.download(list(u.TICKERS.values()),start="2016-01-01",end="2024-12-31",auto_adjust=False,progress=False,threads=False)
+          assert not raw.empty
+          r,c,o={},{},{}
+          for k,t in u.TICKERS.items():
+              r[k]=raw["Close",t];c[k]=raw["Adj Close",t];o[k]=raw["Open",t]*c[k]/r[k]
+          r,c,o=map(pd.DataFrame,(r,c,o))
+          ix=r.dropna().index.intersection(c.dropna().index).intersection(o.dropna().index)
+          r,c,o=[x.loc[ix] for x in (r,c,o)]
+          assert ix.max()==end and ix.min()<pd.Timestamp("2017-01-01")
+          ts={"v1":u.balanced_targets(c,"BALANCED_TREND_V1"),"v2F":u.balanced_targets(c,"BALANCED_TREND_V2F"),"static":u.balanced_targets(c,"STATIC_30_30_15_15_10"),"PQ-CORE":a.pq_targets_authoritative(ix)}
+          rows=[]
+          for n,t in ts.items():
+              for tax in (False,True):
+                  s=u.simulate(o,c,t,"next_close",11.5,tax)
+                  e=s.equity
+                  for label,start,finish in [("2018_2024","2018-01-03","2024-12-30"),("2018_2021","2018-01-03","2021-12-31"),("2022_2024","2022-01-01","2024-12-30")]:
+                      z=e.loc[start:finish];prev=e.loc[e.index<z.index[0]]
+                      base=prev.iloc[-1] if len(prev) else z.iloc[0]
+                      z=z/base
+                      q=e.pct_change().loc[z.index].dropna()
+                      cg=float(z.iloc[-1]**(252/len(z))-1)
+                      row=dict(strategy=n,tax=tax,period=label,cagr=cg,total=float(z.iloc[-1]-1),mdd=float((z/z.cummax().clip(lower=1)-1).min()),sharpe=float(q.mean()/q.std(ddof=1)*np.sqrt(252)))
+                      rows.append(row)
+                  if not tax:e.to_csv(out/(n+"_equity.csv"))
+          print("LONG_PRE_RALLY",json.dumps(rows),flush=True)
+          pd.DataFrame(rows).to_csv(out/"long_pre_rally.csv",index=False)
+          # Same 2024 year for the actual new ETFs and domestic strategies;
+          # original equity curve accounting is retained, not harmonized across studies.
+          p=next(Path("audit").rglob("periods.csv"))
+          df=pd.read_csv(p)
+          print("COMMON_2024_ETF",df.loc[df.period.eq("2024")].to_json(orient="records"),flush=True)
+          names={"refresh/cadence_84d_equity.csv":"84d","refresh/safe_214980_tax1_equity.csv":"PQ-CORE_original_tax","refresh/trend_overlay_equity.csv":"trend10m","refresh/proxy_kodex_200_equity.csv":"KODEX200_proxy","refresh/ivol63_equity.csv":"ivol63","tournament/universe_cap/equity_curve.csv":"universe_cap","tournament/lowvol_trend/equity_curve.csv":"LowVol","tournament/kr_core_portable/equity_curve.csv":"KRCore"}
+          result=[]
+          for fn,n in names.items():
+              p=[p for p in Path("pq").rglob(Path(fn).name) if p.as_posix().endswith(fn)]
+              assert len(p)==1,(fn,p)
+              d=pd.read_csv(p[0],dtype={"date":str})
+              e=pd.Series(d.equity.values,index=pd.to_datetime(d.date,format="%Y%m%d"))
+              ix=e.loc["2024-01-01":"2024-12-31"].index
+              base=e.loc[e.index<ix[0]].iloc[-1]
+              z=e.loc[ix]/base
+              q=e.pct_change().loc[ix].dropna()
+              result.append(dict(strategy=n,ret=float(z.iloc[-1]-1),mdd=float((z/z.cummax().clip(lower=1)-1).min()),sharpe=float(q.mean()/q.std(ddof=1)*np.sqrt(252))))
+          print("COMMON_2024_PQ",json.dumps(result),flush=True)
+          pd.DataFrame(result).to_csv(out/"common_2024_pq.csv",index=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pre-rally-comparison
+          path: pre_rally
