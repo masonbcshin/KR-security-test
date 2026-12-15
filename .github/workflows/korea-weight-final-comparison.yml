@@ -1,0 +1,134 @@
+name: Korea weight final robustness comparison
+on:
+  push:
+    branches: ['research/korea-weight-final-comparison-20261215']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b0f72c4530091cb97e1365acf559e8a1fbbebc75
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r unified_head_to_head/requirements.txt
+      - name: Load archived evidence
+        run: |
+          gh run download 49447326005 -R "$GITHUB_REPOSITORY" -n korea-allocation-robustness -D prev
+          gh run download 48953902412 -R "$GITHUB_REPOSITORY" -n refresh-etf-daily -D prices
+      - name: Stress test and fixed-rule chronological comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONPATH=unified_head_to_head python - <<'PY'
+          import numpy as np,pandas as pd,json,math
+          import yfinance as yf
+          import run_unified as u
+          from pathlib import Path
+          out=Path("weight_final");out.mkdir(exist_ok=True)
+          def find(root,name):
+              fs=list(Path(root).rglob(name));assert len(fs)==1,(name,fs);return fs[0]
+          d=pd.read_csv(find("prev","all_scenarios.csv"))
+          base=d[(d.rule=="BALANCED_TREND_V1")&(d.weight.isin([.1,.2,.3]))].copy()
+          assert len(base)>0
+          stress=[]
+          for (p,period),g in base.groupby(["panel","period"]):
+              if (p,period) not in [("long_old_ETFs_proxy","pre2025"),("long_old_ETFs_proxy","full"),("long_old_ETFs_proxy","2025_2026"),("actual_v12","full"),("actual_v12","2024")]:continue
+              wins=g.pivot(index=["execution","bp","tax"],columns="weight",values="sharpe")
+              assert wins.shape==(12,3) and not wins.isna().any().any()
+              for w,h in g.groupby("weight"):
+                  h0=h[(h.execution=="next_close")&(h.bp==11.5)&(~h.tax)].iloc[0]
+                  h1=h[(h.execution=="next_close")&(h.bp==11.5)&(h.tax)].iloc[0]
+                  h2=h[(h.execution=="next_close")&(h.bp==50)&(h.tax)].iloc[0]
+                  stress.append(dict(panel=p,period=period,weight=w,cagr=h0.cagr,mdd=h0.mdd,sharpe=h0.sharpe,tax_cagr=h1.cagr,tax_mdd=h1.mdd,tax_sharpe=h1.sharpe,stress_cagr=h2.cagr,stress_mdd=h2.mdd,stress_sharpe=h2.sharpe,min_cagr=h.cagr.min(),worst_mdd=h.mdd.min(),min_sharpe=h.sharpe.min(),sharpe_wins=int((wins[w]>=wins.max(axis=1)-1e-12).sum())))
+          print("STRESS",pd.DataFrame(stress).to_json(orient="records"),flush=True)
+          pd.DataFrame(stress).to_csv(out/"stress.csv",index=False)
+          aliases=["K200","SP500H","KTB10","GOLDH","SHORT"]
+          def readprice(n):
+              x=pd.read_csv(find("prices",n),index_col=0,parse_dates=True)
+              x.columns=x.columns.map(lambda z:str(z).zfill(6))
+              return x
+          codes=["069500","449180","148070","411060","153130"]
+          actual=tuple(readprice(n)[codes].set_axis(aliases,axis=1) for n in ("raw.csv","adjusted_close.csv","adjusted_open.csv"))
+          tickers=["069500.KS","143850.KS","148070.KS","132030.KS","153130.KS"]
+          z=yf.download(tickers,start="2016-01-01",end="2026-12-12",auto_adjust=False,threads=False,progress=False)
+          r=z["Close"][tickers].set_axis(aliases,axis=1);c=z["Adj Close"][tickers].set_axis(aliases,axis=1);o=z["Open"][tickers].set_axis(aliases,axis=1)*c/r
+          ix=r.dropna().index.intersection(c.dropna().index).intersection(o.dropna().index)
+          assert str(ix.max().date())=="2026-12-11"
+          long=tuple(x.loc[ix] for x in (r,c,o))
+          saved=dict(u.BASE); summary=[]; annual=[]; pair=[]; validation=[]
+          def stats(q,rf):
+              q=q.dropna();e=(1+q).cumprod()
+              excess=q-rf.reindex(q.index)
+              sh=lambda v:float(v.mean()/v.std(ddof=1)*np.sqrt(252)) if v.std(ddof=1)>1e-12 else float("nan")
+              return dict(days=len(q),ret=float(e.iloc[-1]-1),cagr=float(e.iloc[-1]**(252/len(q))-1),mdd=float((e/e.cummax().clip(lower=1)-1).min()),sharpe=sh(q),excess_sharpe=sh(excess),annual_excess=float(excess.mean()*252))
+          for panel,frames,start in [("long_old_ETFs_proxy",long,"2018-01-02"),("actual_v12",actual,"2024-01-02")]:
+              r,c,o=frames
+              u.EVAL_START=pd.Timestamp(start)
+              rr={}
+              for w in [.1,.2,.3]:
+                  u.BASE={**saved,"K200":w,"SHORT":.4-w}
+                  t=u.balanced_targets(r,"BALANCED_TREND_V1")
+                  s=u.simulate(o,c,t,"next_close",11.5,False)
+                  e=s.equity;rr[w]=e.pct_change()
+                  ref=base[(base.panel==panel)&(base.period=="full")&(base.weight==w)&(base.execution=="next_close")&(base.bp==11.5)&(~base.tax)].iloc[0]
+                  assert abs(e.iloc[-1]-1-ref.ret)<1e-7,(panel,w,e.iloc[-1]-1,ref.ret)
+                  if panel=="actual_v12" and w==.3:
+                      orig=pd.read_csv(find("prices","equity_v1.2.csv"),index_col=0,parse_dates=True).iloc[:,0]
+                      assert orig.index.equals(e.index) and abs(orig-e).max()<1e-8
+                  e.to_csv(out/(panel+"_"+str(w)+".csv"))
+              q=pd.DataFrame(rr).dropna()
+              rf=c.SHORT.pct_change().reindex(q.index)
+              for w in q:
+                  for year,y in q[w].groupby(q.index.year):
+                      annual.append(dict(panel=panel,weight=w,year=int(year),**stats(y,rf)))
+                  windows=[("full",start,"2026-12-11"),("post2025","2025-01-01","2026-12-11"),("2026_aug27_dec11","2026-08-27","2026-12-11")]
+                  if panel=="long_old_ETFs_proxy":windows.extend([("pre2025","2018-01-02","2024-12-30"),("covid_2020","2020-01-01","2020-12-31"),("bear_2022","2022-01-01","2022-12-31")])
+                  else:windows.append(("2024","2024-01-02","2024-12-30"))
+                  for name,a,b in windows:
+                      v=q[w].loc[a:b]
+                      s=stats(v,rf)
+                      cum=(1+v).cumprod()
+                      # Rolling starts from an actual observation, no fabricated prehistory.
+                      roll1=cum/cum.shift(252)-1;roll3=(cum/cum.shift(756))**(1/3)-1
+                      s.update(worst1=float(roll1.min()) if roll1.notna().any() else None,worst3=float(roll3.min()) if roll3.notna().any() else None,positive1=float((roll1.dropna()>0).mean()) if roll1.notna().any() else None)
+                      summary.append(dict(panel=panel,weight=w,period=name,**s))
+              for period,a,b in ([("pre2025","2018-01-02","2024-12-30"),("post2025","2025-01-01","2026-12-11")] if panel=="long_old_ETFs_proxy" else [("full","2024-01-02","2026-12-11")]):
+                  v=q.loc[a:b];f=rf.reindex(v.index)
+                  for block in [21,63]:
+                      arr=v.sub(f,axis=0).dropna().values
+                      n=len(arr);rng=np.random.default_rng(20261215+block)
+                      idx=(rng.integers(0,n,size=(3000,int(np.ceil(n/block)),1))+np.arange(block))%n
+                      sample=arr[idx.reshape(3000,-1)[:,:n]]
+                      sh=sample.mean(axis=1)/sample.std(axis=1,ddof=1)*np.sqrt(252)
+                      for i,j in [(0,1),(0,2),(1,2)]:
+                          dif=sh[:,i]-sh[:,j]
+                          pair.append(dict(panel=panel,period=period,block=block,a=float(v.columns[i]),b=float(v.columns[j]),prob=float((dif>0).mean()),lo=float(np.quantile(dif,.025)),hi=float(np.quantile(dif,.975))))
+              if panel=="long_old_ETFs_proxy":
+                  # Freeze rule selection using only prior three calendar years; evaluate next year, no claim of true forward test.
+                  for year in range(2021,2027):
+                      train=q.loc[str(year-3):str(year-1)]
+                      test=q.loc[str(year)]
+                      tr={w:stats(train[w],rf)["excess_sharpe"] for w in train}
+                      te={w:stats(test[w],rf) for w in test}
+                      winner=max(tr,key=tr.get)
+                      validation.append(dict(year=year,selected=winner,train_sharpe=tr[winner],test_ret=te[winner]["ret"],test_excess_sharpe=te[winner]["excess_sharpe"],all_returns={str(w):v["ret"] for w,v in te.items()}))
+          u.BASE=saved
+          for key,rows in [("SUMMARY",summary),("ANNUAL",annual),("PAIRED",pair),("CHRONO",validation)]:
+              print(key,json.dumps(rows),flush=True)
+              pd.DataFrame(rows).to_csv(out/(key.lower()+".csv"),index=False)
+          print("ARCHIVE_REPRODUCTION PASS",flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: korea-weight-final
+          path: weight_final
