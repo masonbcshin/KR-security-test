@@ -1,0 +1,122 @@
+name: Market regime attribution from archived December research
+on:
+  push:
+    branches: ['research/market-regime-attribution-20261215']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b0f72c4530091cb97e1365acf559e8a1fbbebc75
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r unified_head_to_head/requirements.txt
+      - name: Download existing immutable research evidence
+        run: |
+          set -euo pipefail
+          gh run download 48953902412 -R "$GITHUB_REPOSITORY" -n refresh-etf-daily -D archived_etf
+          gh run download 48954531442 -R "$GITHUB_REPOSITORY" -n refresh-pq-factors -D archived_pq
+      - name: Reproduce original results and decompose annual and market-regime performance
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONPATH=unified_head_to_head python - <<'PY'
+          import pandas as pd,numpy as np,json
+          from pathlib import Path
+          import run_unified as u
+          out=Path("regime_audit");out.mkdir(exist_ok=True)
+          def file(root,name):
+              paths=list(Path(root).rglob(name))
+              assert len(paths)==1,(name,paths)
+              return paths[0]
+          def px(name):
+              d=pd.read_csv(file("archived_etf",name),index_col=0,parse_dates=True)
+              d.columns=d.columns.map(lambda x:str(x).zfill(6))
+              return d
+          raw,cl,op=[px(x) for x in ["raw.csv","adjusted_close.csv","adjusted_open.csv"]]
+          assert raw.index.equals(cl.index) and raw.index.equals(op.index)
+          assert str(cl.index.max().date())=="2026-12-11"
+          u.EVAL_START=pd.Timestamp("2024-01-02")
+          aliases={"069500":"K200","449180":"SP500H","148070":"KTB10","411060":"GOLDH","153130":"SHORT"}
+          r,c,o=[d[list(aliases)].rename(columns=aliases) for d in (raw,cl,op)]
+          assert (c>0).all().all() and (r>0).all().all()
+          targets=u.balanced_targets(r,"BALANCED_TREND_V1")
+          sim=u.simulate(o,c,targets,"next_close",11.5,False)
+          archived=pd.read_csv(file("archived_etf","equity_v1.2.csv"),index_col=0,parse_dates=True).iloc[:,0]
+          assert sim.equity.index.equals(archived.index)
+          drift=float((sim.equity-archived).abs().max())
+          assert drift<1e-8,drift
+          print("REPRODUCTION",drift,flush=True)
+          def no_kr(t):
+              return {d:{**w,"K200":0.,"SHORT":w.get("SHORT",0.)+w.get("K200",0.)} for d,w in t.items()}
+          static=u.balanced_targets(r,"STATIC_30_30_15_15_10")
+          sims={"v1.2":sim,"v1.2_no_Korea":u.simulate(o,c,no_kr(targets),"next_close",11.5,False),"static_v1.2":u.simulate(o,c,static,"next_close",11.5,False),"static_no_Korea":u.simulate(o,c,no_kr(static),"next_close",11.5,False)}
+          eq={name:s.equity for name,s in sims.items()}
+          for name in ["v1","v1.1","v2F_original","static_original"]:
+              eq[name]=pd.read_csv(file("archived_etf","equity_"+name+".csv"),index_col=0,parse_dates=True).iloc[:,0]
+          for a in c.columns:
+              e=c[a].loc[sim.equity.index];eq[a]=e/e.iloc[0]
+          periods=[("2024","2024-01-02","2024-12-31"),("2025","2025-01-01","2025-12-31"),("2026_YTD","2026-01-01","2026-12-11"),("2025_2026","2025-01-01","2026-12-11"),("full","2024-01-02","2026-12-11"),("post_research","2026-08-27","2026-12-11")]
+          def metrics(e,a,b):
+              ix=e.loc[a:b].index
+              if len(ix)<2:return {}
+              prev=e.loc[e.index<ix[0]]
+              base=prev.iloc[-1] if len(prev) else e.loc[ix[0]]
+              z=e.loc[ix]/base
+              daily=e.pct_change().loc[ix].dropna()
+              return {"return":float(z.iloc[-1]-1),"mdd":float((z/z.cummax().clip(lower=1)-1).min()),"sharpe":float(daily.mean()/daily.std(ddof=1)*np.sqrt(252)) if daily.std(ddof=1)>0 else None,"days":len(ix)}
+          rows=[]
+          for name,e in eq.items():
+              for label,a,b in periods:rows.append({"strategy":name,"period":label,**metrics(e,a,b)})
+          df=pd.DataFrame(rows);df.to_csv(out/"periods.csv",index=False)
+          print("ANNUAL",df.to_json(orient="records"),flush=True)
+          # Exact additive P&L per holding in the original next-close engine.
+          shares=pd.Series(0.,index=c.columns);wealth=1.;old=None;initial=False;ledger=[]
+          for d in sim.equity.index:
+              price=c.loc[d];gain=shares*(price-old) if old is not None else shares*0
+              before=wealth+gain.sum()
+              fee=float(sim.costs.loc[d])
+              if d in targets:
+                  tw=pd.Series(targets[d]).reindex(c.columns).fillna(0)
+                  shares=tw*(before-fee)/price
+              wealth=before-fee
+              assert abs(wealth-sim.equity.loc[d])<1e-8,(d,wealth,sim.equity.loc[d])
+              ledger.append({"date":d,**gain.to_dict(),"cost":-fee,"wealth":wealth,"K200_weight":float((shares*price)["K200"]/wealth)})
+              old=price
+          p=pd.DataFrame(ledger).set_index("date");p.to_csv(out/"contributions.csv")
+          for label,a,b in periods:
+              z=p.loc[a:b];prev=p.loc[p.index<z.index[0],"wealth"]
+              base=float(prev.iloc[-1]) if len(prev) else 1.
+              contrib=(z[list(c.columns)+["cost"]].sum()/base).to_dict()
+              print("CONTRIB",label,json.dumps({"contribution":contrib,"sum":sum(contrib.values()),"mean_korea_weight":float(z.K200_weight.mean()),"end":str(z.index.max().date())}),flush=True)
+          # Full-history stock and PQ equity curves use original study accounting.
+          pqfiles=["tournament/universe_cap/equity_curve.csv","tournament/lowvol_trend/equity_curve.csv","tournament/kr_core_portable/equity_curve.csv","refresh/cadence_84d_equity.csv","refresh/safe_214980_tax1_equity.csv","refresh/trend_overlay_equity.csv","refresh/proxy_kodex_200_equity.csv","refresh/ivol63_equity.csv"]
+          rr=[]
+          for fn in pqfiles:
+              paths=[f for f in Path("archived_pq").rglob(Path(fn).name) if f.as_posix().endswith(fn)]
+              if len(paths)!=1:
+                  print("MISSING_ARCHIVE",fn,[str(p) for p in paths]);continue
+              q=pd.read_csv(paths[0],dtype={"date":str})
+              e=pd.Series(q.equity.values,index=pd.to_datetime(q.date,format="%Y%m%d"))
+              for label,a,b in [("pre2025","2018-01-01","2024-12-31"),("2025","2025-01-01","2025-12-31"),("2026","2026-01-01","2026-12-10"),("2025_2026","2025-01-01","2026-12-10")]:
+                  z=metrics(e,a,b)
+                  if z:
+                      z["cagr"]=(1+z["return"])**(252/z["days"])-1
+                      rr.append({"strategy":fn,"period":label,**z})
+          print("LONG_HISTORY",json.dumps(rr),flush=True)
+          pd.DataFrame(rr).to_csv(out/"long_history.csv",index=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: market-regime-attribution
+          path: regime_audit
