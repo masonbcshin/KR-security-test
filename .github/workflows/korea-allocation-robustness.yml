@@ -1,0 +1,127 @@
+name: Korea allocation robustness without recent rally
+on:
+  push:
+    branches: ['research/korea-allocation-robustness-20261215']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b0f72c4530091cb97e1365acf559e8a1fbbebc75
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r unified_head_to_head/requirements.txt
+      - name: Retrieve archived actual ETF prices
+        run: gh run download 48953902412 -R "$GITHUB_REPOSITORY" -n refresh-etf-daily -D archived
+      - name: Compare fixed weight grid on long proxy and actual portfolio
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONPATH=unified_head_to_head python - <<'PY'
+          import pandas as pd,numpy as np,json,itertools,math
+          import yfinance as yf
+          from pathlib import Path
+          import run_unified as u
+          out=Path("allocation");out.mkdir(exist_ok=True)
+          aliases=["K200","SP500H","KTB10","GOLDH","SHORT"]
+          end=pd.Timestamp("2026-12-11")
+          def archive(name):
+              d=pd.read_csv(next(Path("archived").rglob(name)),index_col=0,parse_dates=True)
+              d.columns=d.columns.map(lambda x:str(x).zfill(6))
+              return d
+          ar,ac,ao=[archive(n) for n in ("raw.csv","adjusted_close.csv","adjusted_open.csv")]
+          def select(d,codes):return d[codes].set_axis(aliases,axis=1)
+          actual_codes=["069500","449180","148070","411060","153130"]
+          actual=tuple(select(d,actual_codes) for d in (ar,ac,ao))
+          old_codes=["069500.KS","143850.KS","148070.KS","132030.KS","153130.KS"]
+          d=yf.download(old_codes,start="2016-01-01",end="2026-12-12",auto_adjust=False,progress=False,threads=False)
+          assert isinstance(d.columns,pd.MultiIndex)
+          r=d["Close"][old_codes].set_axis(aliases,axis=1)
+          c=d["Adj Close"][old_codes].set_axis(aliases,axis=1)
+          o=d["Open"][old_codes].set_axis(aliases,axis=1)*c/r
+          ix=r.dropna().index.intersection(c.dropna().index).intersection(o.dropna().index)
+          long=tuple(x.loc[ix] for x in (r,c,o))
+          assert ix.max()==end and ix.min()<pd.Timestamp("2017-01-01")
+          assert actual[0].index.max()==end
+          # Fixed grid, freed domestic sleeve to short bonds, other sleeves unchanged.
+          # Raw-price SMA200 used consistently with current production rule.
+          original_base=dict(u.BASE)
+          results=[];equities={};primary_returns={}
+          for panel,frames,start,periods in [
+              ("long_old_ETFs_proxy",long,"2018-01-02",[("2018_2021","2018-01-02","2021-12-31"),("2022_2024","2022-01-01","2024-12-30"),("pre2025","2018-01-02","2024-12-30"),("2025_2026","2025-01-01","2026-12-11"),("full","2018-01-02","2026-12-11")]),
+              ("actual_v12",actual,"2024-01-02",[("2024","2024-01-02","2024-12-30"),("2025","2025-01-01","2025-12-30"),("2026","2026-01-01","2026-12-11"),("full","2024-01-02","2026-12-11")])]:
+              r,c,o=frames
+              u.EVAL_START=pd.Timestamp(start)
+              for w,rule,exe,bp,tax in itertools.product([0,.1,.2,.3],["BALANCED_TREND_V1","BALANCED_TREND_V2F","STATIC_30_30_15_15_10"],["next_close","next_open"],[11.5,25,50],[False,True]):
+                  u.BASE={**original_base,"K200":w,"SHORT":original_base["SHORT"]+original_base["K200"]-w}
+                  t=u.balanced_targets(r,rule)
+                  s=u.simulate(o,c,t,exe,bp,tax)
+                  key=(panel,w,rule,exe,bp,tax)
+                  e=s.equity
+                  primary=exe=="next_close" and bp==11.5 and not tax
+                  if primary:
+                      equities[key]=e
+                      primary_returns[key]=e.pct_change()
+                  for label,a,b in periods:
+                      z=e.loc[a:b];p=e.loc[e.index<z.index[0]]
+                      base=p.iloc[-1] if len(p) else z.iloc[0]
+                      z=z/base
+                      rr=e.pct_change().loc[z.index].dropna()
+                      cg=float(z.iloc[-1]**(252/len(z))-1)
+                      mdd=float((z/z.cummax().clip(lower=1)-1).min())
+                      sh=float(rr.mean()/rr.std(ddof=1)*np.sqrt(252))
+                      results.append(dict(panel=panel,weight=w,rule=rule,execution=exe,bp=bp,tax=tax,period=label,cagr=cg,mdd=mdd,sharpe=sh,ret=float(z.iloc[-1]-1),calmar=cg/abs(mdd) if mdd<0 else None))
+          u.BASE=original_base
+          df=pd.DataFrame(results);df.to_csv(out/"all_scenarios.csv",index=False)
+          p=df[(df.execution=="next_close")&(df.bp==11.5)&(~df.tax)]
+          print("PRIMARY",p.to_json(orient="records"),flush=True)
+          # Block-bootstrap on pre-2025 daily paired returns. No optimization.
+          boot=[]
+          for panel,period,a,b in [("long_old_ETFs_proxy","pre2025","2018-01-02","2024-12-30"),("actual_v12","full","2024-01-02","2026-12-11")]:
+              for rule in ["BALANCED_TREND_V1","BALANCED_TREND_V2F"]:
+                  ref=primary_returns[(panel,.3,"BALANCED_TREND_V1","next_close",11.5,False)].loc[a:b]
+                  for w in [0,.1,.2,.3]:
+                      if rule=="BALANCED_TREND_V1" and w==.3:continue
+                      ch=primary_returns[(panel,w,rule,"next_close",11.5,False)].loc[a:b]
+                      prob=u.bootstrap(ch,ref)
+                      boot.append(dict(panel=panel,period=period,rule=rule,weight=w,p_sharpe_gt_baseline=prob))
+          print("BOOT",json.dumps(boot),flush=True)
+          pd.DataFrame(boot).to_csv(out/"bootstrap.csv",index=False)
+          # Worst calendar-year return and worst rolling 12-month return.
+          risk=[]
+          for key,e in equities.items():
+              panel,w,rule,exe,bp,tax=key
+              z=e.loc[:"2024-12-30"] if panel=="long_old_ETFs_proxy" else e
+              yrs=z.groupby(z.index.year).last()
+              yr=yrs/yrs.shift(1)-1
+              yr.iloc[0]=yrs.iloc[0]/z.iloc[0]-1
+              rolling=z/z.shift(252)-1
+              risk.append(dict(panel=panel,weight=w,rule=rule,worst_calendar_year=float(yr.min()),worst_rolling_252=float(rolling.min()) if rolling.notna().any() else None,negative_years=int((yr<0).sum())))
+          print("RISK",json.dumps(risk),flush=True)
+          pd.DataFrame(risk).to_csv(out/"risk.csv",index=False)
+          # Equal-weight regime ranking uses 2018-21 and 2022-24 only;
+          # 2025-26 separately reported, not used for selection.
+          q=p[(p.panel=="long_old_ETFs_proxy")&(p.period.isin(["2018_2021","2022_2024"]))]
+          score=q.groupby(["rule","weight"]).agg(worst_sharpe=("sharpe","min"),mean_sharpe=("sharpe","mean"),worst_mdd=("mdd","min"),mean_cagr=("cagr","mean")).reset_index()
+          print("REGIME",score.sort_values("worst_sharpe",ascending=False).to_json(orient="records"),flush=True)
+          score.to_csv(out/"regime.csv",index=False)
+          # Confirm current v1.2 replay against immutable archived equity.
+          old=pd.read_csv(next(Path("archived").rglob("equity_v1.2.csv")),index_col=0,parse_dates=True).iloc[:,0]
+          new=equities[("actual_v12",.3,"BALANCED_TREND_V1","next_close",11.5,False)]
+          assert old.index.equals(new.index) and (old-new).abs().max()<1e-8
+          print("REPRODUCTION PASS",flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: korea-allocation-robustness
+          path: allocation
