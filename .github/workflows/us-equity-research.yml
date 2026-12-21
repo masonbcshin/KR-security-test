@@ -1,0 +1,50 @@
+name: US equity research (isolated)
+on:
+  push:
+    branches:
+      - research/us-equity-long-horizon-20261221
+    paths:
+      - 'research/us_equity/**'
+      - '.github/workflows/us-equity-research.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: us-equity-research-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  run:
+    if: github.ref == 'refs/heads/research/us-equity-long-horizon-20261221'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: research/us_equity
+    env:
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: research/us_equity/requirements.txt
+      - name: Install research dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Verify synthetic accounting and bootstrap
+        run: python -m unittest -v
+      - name: Fetch market and FX inputs into ephemeral runner
+        run: python fetch_data.py --data "${{ runner.temp }}/us-equity-data"
+      - name: Re-run frozen historical comparisons
+        run: python run.py --data "${{ runner.temp }}/us-equity-data" --output "${{ runner.temp }}/us-equity-results"
+      - name: Research summary
+        if: success()
+        run: cat "${{ runner.temp }}/us-equity-results/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: us-equity-research-results
+          path: |
+            ${{ runner.temp }}/us-equity-results/results.json
+            ${{ runner.temp }}/us-equity-results/summary.md
+          retention-days: 14
